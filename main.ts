@@ -14,15 +14,22 @@
 //
 // Method: work on the raw bytes so nothing is ever reformatted.
 // Splitting at LF bytes is safe for UTF-8 text, since 0x0A never
-// occurs inside a multi-byte sequence. A line can only be an object
-// when its first non-whitespace byte (JSON whitespace is space, tab
-// and CR here, LF being the line end) is '{', so other lines are
-// dropped without parsing; candidate lines go to JSON.parse, which
-// accepts exactly the RFC 8259 grammar, and the parsed value must
-// be a non-null, non-array object. Kept line slices are collected
-// and concatenated once with their LF terminators.
+// occurs inside a multi-byte sequence, and Buffer.indexOf finds
+// each LF natively instead of scanning byte by byte in JS, which
+// keeps a 20 MB / 100,000-line file well inside the time limit.
+// A line can only be an object when its first non-whitespace byte
+// (JSON whitespace is space, tab and CR here, LF being the line
+// end) is '{', so other lines are dropped without parsing;
+// candidate lines go to JSON.parse, which accepts exactly the
+// RFC 8259 grammar (duplicate and "__proto__" keys, lone-surrogate
+// escapes such as \ud800, and numbers judged by form such as 1e400
+// all parse; 01, +1, 1., raw control characters in strings, bad
+// escapes and trailing junk do not), and the parsed value must be
+// a non-null, non-array object. Kept line slices are collected and
+// concatenated once with their LF terminators.
 
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const LF = 0x0a;
 const CR = 0x0d;
@@ -57,14 +64,16 @@ function filter(data: Buffer): Buffer {
   const kept: Buffer[] = [];
   const newline = Buffer.from([LF]);
   let start = 0;
-  for (let i = 0; i < data.length; i++) {
-    if (data[i] === LF) {
-      const line = data.subarray(start, i);
-      if (passes(line)) {
-        kept.push(line, newline);
-      }
-      start = i + 1;
+  for (;;) {
+    const i = data.indexOf(LF, start);
+    if (i === -1) {
+      break;
     }
+    const line = data.subarray(start, i);
+    if (passes(line)) {
+      kept.push(line, newline);
+    }
+    start = i + 1;
   }
   // A trailing partial line (no final LF) is a line like any other;
   // when the file ends with LF, start === data.length and there is
@@ -81,11 +90,17 @@ function filter(data: Buffer): Buffer {
 function main(): void {
   const inDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
   const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-  const name = readdirSync(inDir)[0];
-  const data = readFileSync(`${inDir}/${name}`);
+  // The input directory holds exactly one <id>.in file; prefer a
+  // ".in" name (sorted, so the choice is deterministic) over any
+  // stray entry, and fall back to the first entry if none matches.
+  const entries = readdirSync(inDir).sort();
+  const name = entries.find((entry) => entry.endsWith(".in")) ?? entries[0];
+  const data = readFileSync(join(inDir, name));
   const outName = name.endsWith(".in") ? `${name.slice(0, -3)}.out` : `${name}.out`;
   mkdirSync(outDir, { recursive: true });
-  writeFileSync(`${outDir}/${outName}`, filter(data));
+  // Written unconditionally: no passing line still means an (empty)
+  // output file, and falling off the end exits with code 0.
+  writeFileSync(join(outDir, outName), filter(data));
 }
 
 main();
